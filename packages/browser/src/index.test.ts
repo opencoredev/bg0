@@ -1567,6 +1567,43 @@ describe('model load recovery', () => {
       await until(() => full.dispose.mock.calls.length === 1)
     })
 
+    test('lite preserves a replacement full download sharing a retired watch', async () => {
+      const signals: AbortSignal[] = []
+      const headers = Promise.withResolvers<void>()
+      env.fetch = mock(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.signal) signals.push(init.signal)
+        if (signals.length === 1) return stalledResponse()
+        await headers.promise
+        init?.signal?.throwIfAborted()
+        return new Response()
+      })
+      spyOn(AutoModel, 'from_pretrained').mockImplementation(async (id) => {
+        if (id === FULL_MODEL.id) {
+          await (await env.fetch(modelFile(FULL_MODEL))).arrayBuffer()
+        }
+        return model('logits') as never
+      })
+      const warm = new AbortController()
+      const warming = prepareBackgroundRemoval({
+        model: 'full',
+        signal: warm.signal,
+      })
+      await until(() => signals.length === 1)
+      warm.abort()
+      await expect(warming).rejects.toMatchObject({ code: 'cancelled' })
+      clearModelCache()
+
+      const replacement = removeBackground(png, { model: 'full' })
+      await until(() => signals.length === 2)
+      await prepareBackgroundRemoval({ model: 'lite' })
+      headers.resolve()
+      expect(await replacement).toMatchObject({ model: 'birefnet' })
+      await until(() => signals[0].aborted)
+      expect(await removeBackground(png, { model: 'full' })).toMatchObject({
+        model: 'birefnet',
+      })
+    })
+
     test('lite stops an unused full download even after a cache reset', async () => {
       const opened = Promise.withResolvers<AbortSignal>()
       const headers = Promise.withResolvers<Response>()
