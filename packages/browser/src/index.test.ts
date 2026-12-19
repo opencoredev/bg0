@@ -1536,6 +1536,67 @@ describe('model load recovery', () => {
       ])
     })
 
+    test('reset does not delay cancellation while a retired load is pending', async () => {
+      const full = model('logits')
+      const finish = Promise.withResolvers<void>()
+      const started = Promise.withResolvers<void>()
+      spyOn(AutoModel, 'from_pretrained').mockImplementation(async () => {
+        started.resolve()
+        await finish.promise
+        return full as never
+      })
+      const warm = new AbortController()
+      const warming = prepareBackgroundRemoval({
+        model: 'full',
+        signal: warm.signal,
+      })
+      await started.promise
+      clearModelCache()
+      warm.abort()
+      const result = warming.catch((error: unknown) => error)
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        expect(await Promise.race([result, 'pending'])).toMatchObject({
+          code: 'cancelled',
+        })
+        expect(full.dispose).not.toHaveBeenCalled()
+      } finally {
+        finish.resolve()
+        await result
+      }
+      await until(() => full.dispose.mock.calls.length === 1)
+    })
+
+    test('lite stops an unused full download even after a cache reset', async () => {
+      const opened = Promise.withResolvers<AbortSignal>()
+      const headers = Promise.withResolvers<Response>()
+      env.fetch = mock(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.signal) opened.resolve(init.signal)
+        return headers.promise
+      })
+      spyOn(AutoModel, 'from_pretrained').mockImplementation(async (id) => {
+        if (id === FULL_MODEL.id) await env.fetch(modelFile(FULL_MODEL))
+        return model('logits') as never
+      })
+      const warm = new AbortController()
+      const warming = prepareBackgroundRemoval({
+        model: 'full',
+        signal: warm.signal,
+      })
+      const signal = await opened.promise
+      try {
+        warm.abort()
+        await expect(warming).rejects.toMatchObject({ code: 'cancelled' })
+        clearModelCache()
+        expect(signal.aborted).toBe(false)
+        await prepareBackgroundRemoval({ model: 'lite' })
+        expect(signal.aborted).toBe(true)
+      } finally {
+        headers.resolve(new Response())
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      }
+    })
+
     test('choosing lite stops a full download nobody waits on, without marking it failed', async () => {
       const { signals, load } = stallFullDownload()
       const warm = new AbortController()
