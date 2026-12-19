@@ -171,6 +171,9 @@ type EngineLoad = {
 
 const MODEL_CACHE_NAME = 'transformers-cache'
 const engineLoads = new Map<string, EngineLoad>()
+// Reset detaches pending loads from the cache, but lite must still be able
+// to stop a retired full download once its last caller leaves.
+const retiredDownloads = new Map<EngineLoad, string>()
 const failedEngines = new Set<string>()
 // A damaged cached model is evicted once, however many loads read it.
 const corruptModels = createFailureEvictions(
@@ -197,7 +200,10 @@ export function getBrowserCapabilities(): BrowserCapabilities {
 
 export function clearModelCache(): void {
   clearIosModel()
-  for (const load of engineLoads.values()) {
+  for (const [key, load] of engineLoads) {
+    if (!load.settled && load.definition.name === 'birefnet') {
+      retiredDownloads.set(load, key)
+    }
     void retireEngine(load)
   }
   engineLoads.clear()
@@ -588,6 +594,7 @@ async function getPreferredEngine(
 function requestTier(tier: ModelTier = 'auto'): ModelTier {
   latestTier = tier
   for (const [key, load] of engineLoads) stopIfUnwanted(key, load)
+  for (const [load, key] of retiredDownloads) stopIfUnwanted(key, load)
   return tier
 }
 
@@ -745,8 +752,8 @@ async function getEngine(
     const promise = loadEngine(
       choice,
       (progress) => {
-        if (engineLoads.get(key) !== currentLoad) return
         currentLoad.progress = progress
+        if (engineLoads.get(key) !== currentLoad) return
         for (const listener of currentLoad.listeners) {
           notifyEngineProgress(listener, progress)
         }
@@ -775,6 +782,7 @@ async function getEngine(
     engineLoads.set(key, load)
     const settle = () => {
       currentLoad.settled = true
+      retiredDownloads.delete(currentLoad)
       // A full session that finished starting after lite was chosen, with
       // nobody waiting on it, is released instead of kept.
       stopIfUnwanted(key, currentLoad)
@@ -803,8 +811,11 @@ async function getEngine(
     if (released) return
     released = true
     reservedLoad.users--
-    if (reservedLoad.retired) await retireEngine(reservedLoad)
-    else stopIfUnwanted(key, reservedLoad)
+    if (!reservedLoad.retired) return stopIfUnwanted(key, reservedLoad)
+    if (reservedLoad.settled) return retireEngine(reservedLoad)
+    // An aborted acquisition must not wait for an unfinished model load.
+    stopIfUnwanted(key, reservedLoad)
+    void retireEngine(reservedLoad)
   }
   reservedLoad.listeners.add(onDownload)
   try {
